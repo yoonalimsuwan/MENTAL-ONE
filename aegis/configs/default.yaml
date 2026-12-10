@@ -1,0 +1,27 @@
+# configs/default.yaml
+# Project AEGIS Configuration
+
+# Model architecture
+image_size: 224
+num_joints: 33  # MediaPipe pose landmarks
+hidden_dim: 512
+
+# Training
+num_epochs: 100
+batch_size: 32
+learning_rate: 0.0001
+weight_decay: 0.01
+gradient_accumulation_steps: 4
+use_amp: true  # Automatic Mixed Precision
+
+# Data
+num_workers: 8
+pin_memory: true
+
+# Checkpointing
+save_every_n_epochs: 10
+checkpoint_dir: "checkpoints"
+
+# Logging
+log_every_n_steps: 100
+tensorboard_dir: "logs"
