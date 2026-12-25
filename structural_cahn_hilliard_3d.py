@@ -1,5 +1,5 @@
 # =============================================================================
-# STRUCTURAL CAHN-HILLIARD 3D  (v3) — Fourth-Order Structural PDE Suite
+# STRUCTURAL CAHN-HILLIARD 3D  (v2) — Fourth-Order Structural PDE Suite
 # Component #4 of the SUPER DNS ONE Cluster — ONE Ecosystem
 # =============================================================================
 # Developer    : PAI , Yoon A Limsuwan
@@ -16,9 +16,7 @@
 #                             full differentiability audit, ONE Ecosystem
 #                             integration pattern, IMEX spectral scheme,
 #                             one_core_fold cross-ecosystem import chain,
-#                             FoldCahnHilliardBridge coupling protocol,
-#                             one_core_mental integration (v3), cross-ecosystem
-#                             CahnHilliardMentalBridge architecture
+#                             FoldCahnHilliardBridge coupling protocol
 #   - Gemini   (Google)     — initial operator scaffolding, structural operators
 #   - GPT      (OpenAI)     — literature cross-check, numerical stability advice
 #   - DeepSeek              — alternative stencil verification
@@ -111,8 +109,6 @@ logger = logging.getLogger("CahnHilliard3D")
 # ---------------------------------------------------------------------------
 # ONE Ecosystem core imports
 # Priority order:
-#   0. one_core_mental  — MENTAL ONE ecosystem  (provides CahnHilliardMentalBridge
-#                         + structural_biharmonic_n when DNS core unavailable)
 #   1. one_core         — SUPER DNS ONE ecosystem (primary home of CH3D)
 #   2. one_core_fold    — REAL FOLD ONE ecosystem  (cross-ecosystem coupling)
 #   3. standalone       — no dependencies (graceful fallback)
@@ -124,25 +120,6 @@ logger = logging.getLogger("CahnHilliard3D")
 # code can do:
 #   from structural_cahn_hilliard_3d import FoldCahnHilliardBridge
 # ---------------------------------------------------------------------------
-
-# ── Priority 0: one_core_mental  (always attempt — provides CahnHilliardMentalBridge)
-_HAS_ONE_CORE_MENTAL = False
-CahnHilliardMentalBridge = None  # type: ignore[assignment]
-try:
-    from one_core_mental import (
-        SemanticStateContraction,
-        CSOCBase,
-        InterfaceDetectorBase,
-        CahnHilliardMentalBridge,
-        structural_biharmonic_n as _biharmonic_mental,
-        soft_clamp as _soft_clamp_mental,
-        MENTAL_VERSION,
-    )
-    _HAS_ONE_CORE_MENTAL = True
-except ImportError:
-    _biharmonic_mental = None
-    _soft_clamp_mental = None
-    MENTAL_VERSION     = "unavailable"
 try:
     from one_core import (
         SemanticStateContraction,
@@ -159,8 +136,7 @@ except ImportError:
     _HAS_ONE_CORE = False
     ONE_VERSION   = "standalone"
     _CahnHilliardDNSBridgeCore = None
-    # Use one_core_mental biharmonic if available, else None
-    _biharmonic_core = _biharmonic_mental if _HAS_ONE_CORE_MENTAL else None
+    _biharmonic_core           = None
     # Attempt to satisfy shared-component imports from one_core_fold
     # (REAL FOLD ONE ecosystem cross-coupling)
     try:
@@ -184,9 +160,8 @@ except ImportError:
         CahnHilliardSSCAdapter  = None  # type: ignore[assignment]
         logger.warning("one_core and one_core_fold not found — running in standalone mode.")
 
-    # Standalone fallbacks for abstract bases — only if one_core_mental
-    # did not already supply them
-    if not _HAS_ONE_CORE_FOLD and not _HAS_ONE_CORE_MENTAL:
+    # Standalone fallbacks for abstract bases (used only if neither core available)
+    if not _HAS_ONE_CORE_FOLD:
         import torch.nn as _nn
         from abc import ABC as _ABC, abstractmethod as _abstractmethod
 
@@ -242,8 +217,41 @@ _SOFTPLUS_B = 100.0
 
 def _softplus_floor(x: torch.Tensor, floor: float,
                     beta: float = _SOFTPLUS_B) -> torch.Tensor:
-    """Differentiable lower bound: floor + softplus(x - floor)."""
-    return floor + F.softplus(x - floor, beta=beta)
+    """
+    Differentiable lower bound: smoothly clamps x to be >= floor.
+
+    BUGFIX (2026-06): the previous implementation returned
+        floor + softplus(x - floor, beta)
+    which, at x == floor, evaluates to
+        floor + softplus(0, beta) = floor + log(2)/beta.
+    With the default beta=100 this adds a FIXED ABSOLUTE offset of
+    log(2)/100 ~= 0.00693 regardless of the requested `floor` value. For
+    any sigma_min smaller than ~0.01 (e.g. the CahnHilliardConfig default
+    of 1e-3), the *effective* floor actually enforced by every call site
+    in this file was ~0.00693, not the configured sigma_min -- silently
+    making sigma roughly 7x stiffer than intended at default config, and
+    making `cfg.sigma_min` not correspond to the true numerical floor for
+    any value below ~0.007.
+
+    Fix: scale `beta` so the softplus transition width stays a small
+    *fraction* of `floor`'s own magnitude rather than a fixed absolute
+    width. This keeps the offset log(2)/beta_eff negligible relative to
+    `floor` at every scale (tiny floors get proportionally tiny offsets;
+    large floors keep the original beta), while preserving the
+    function's lower-bound guarantee (output >= floor for all real x)
+    and its differentiability/monotonicity (a beta rescale is still a
+    valid softplus, just sharper).
+
+    `beta` remains overridable by callers; the adaptive rescale only
+    raises beta above the caller-supplied value when the latter would
+    otherwise produce an offset larger than ~2% of |floor|, so it never
+    makes the transition softer than requested -- only sharper when
+    needed to respect a small floor.
+    """
+    floor_scale = max(abs(floor), 1e-6)
+    min_beta_for_floor = math.log(2.0) / (0.02 * floor_scale)
+    beta_eff = max(beta, min_beta_for_floor)
+    return floor + F.softplus(x - floor, beta=beta_eff)
 
 
 def _soft_abs(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -805,8 +813,7 @@ class StructuralCahnHilliard3D(nn.Module):
     def extra_repr(self) -> str:
         c = self.cfg
         return (f"scheme={c.scheme}, lap={c.laplacian}, "
-                f"eps={c.epsilon}, dt={c.dt:.2e}, dx={c.dx}, M={c.mobility}, "
-                f"one_core_mental={'yes' if _HAS_ONE_CORE_MENTAL else 'no'}")
+                f"eps={c.epsilon}, dt={c.dt:.2e}, dx={c.dx}, M={c.mobility}")
 
 
 # =============================================================================
@@ -1096,10 +1103,27 @@ class PhaseFieldCrystal3D(StructuralCahnHilliard3D):
         """
         IMEX for PFC.
 
-        Implicit denominator absorbs k^2, k^4, k^6 terms:
-            denom = 1 + dt*M*sigma_mean*(k^2 + k^4 + k^6)
+        The PDE is ``du/dt = Delta_S(mu_PFC)`` with
+            mu_PFC = (r*u + u^3) + u + 2*Delta_S(u) + Delta_S^2(u)
+        i.e. mu_PFC = f'(u) + (1 + Delta_S)^2 u, where f(u) = r/2*u^2 + 1/4*u^4.
 
-        Explicit part: nonlinear + lower-order linear terms.
+        Only the cubic/quartic term f'(u) = r*u + u^3 is genuinely
+        nonlinear; everything else is linear in u and, for the
+        homogeneous (sigma ~ sigma_mean) part, diagonal in Fourier space.
+        Treating the FULL linear part implicitly via backward Euler on
+            du/dt = Delta_S[f'(u)] + Delta_S(1 + Delta_S)^2 u
+        gives, in Fourier space (Delta -> -sigma_mean*k^2 for the
+        homogeneous part):
+            du/dt|_linear -> -sigma_mean*k^2 * (1 - sigma_mean*k^2)^2 * u_hat
+                            = -sigma_mean*(k^2 - 2*sigma_mean*k^4 + sigma_mean^2*k^6) * u_hat
+        so the implicit denominator is
+            denom = 1 + dt*M*sigma_mean*(k^2 - 2*sigma_mean*k^4 + sigma_mean^2*k^6)
+        (previously this had +k^4 instead of -2*sigma_mean*k^4, which
+        silently produced incorrect PFC dynamics whenever scheme="imex"
+        was selected; scheme="explicit", the default, was unaffected).
+
+        The remaining inhomogeneous correction (sigma varying in space)
+        and the genuine nonlinearity f'(u) are treated explicitly.
         """
         cfg        = self.cfg
         nx, ny, nz = u.shape
@@ -1109,16 +1133,35 @@ class PhaseFieldCrystal3D(StructuralCahnHilliard3D):
         sigma_mean = sigma.mean()
         r          = cfg.pfc_r
 
-        lap1   = self._structural_laplacian(u, sigma)
-        nonlin = (r * u + u**3) + u + 2.0 * lap1
+        # Linear operator (1 + Delta_S)^2 u = u + 2*Delta_S(u) + Delta_S^2(u),
+        # applied via the actual (possibly spatially-varying) structural
+        # Laplacian, then Delta_S of the WHOLE mu_PFC gives the true RHS.
+        lap1 = self._structural_laplacian(u, sigma)                  # Delta_S(u)
+        lap2 = self._structural_laplacian(lap1, sigma)                # Delta_S^2(u)
+        mu_pfc_linear_part = u + 2.0 * lap1 + lap2                    # (1+Delta_S)^2 u
+        mu_pfc_nonlin_part = r * u + u**3                              # f'(u)
 
-        u_hat      = torch.fft.rfftn(u,      norm="ortho")
-        nonlin_hat = torch.fft.rfftn(nonlin, norm="ortho")
+        # Full real-space RHS: Delta_S applied to the complete mu_PFC
+        # (both the nonlinear f'(u) term and the linear (1+Delta_S)^2 u
+        # term). This is divided by the implicit spectral denominator
+        # below, which represents (1 - dt*M*L_eig) for the homogeneous
+        # linear part L_eig — a standard linearly-implicit / IMEX-via-
+        # division scheme: as dt -> 0, denom -> 1 and this reduces
+        # exactly to forward Euler on du/dt = Delta_S(mu_PFC); for finite
+        # dt, the stiff (1+Delta_S)^2 contribution is implicitly damped
+        # via the denominator rather than amplified, giving unconditional
+        # linear stability for the homogeneous (sigma ~ sigma_mean) case.
+        explicit_rhs = self._structural_laplacian(mu_pfc_nonlin_part + mu_pfc_linear_part, sigma)
+
+        u_hat       = torch.fft.rfftn(u,            norm="ortho")
+        explicit_hat = torch.fft.rfftn(explicit_rhs, norm="ortho")
 
         k4    = k2 ** 2
         k6    = k2 ** 3
-        denom = 1.0 + cfg.dt * cfg.mobility * sigma_mean * (k2 + k4 + k6)
-        u_new_hat = (u_hat + cfg.dt * cfg.mobility * nonlin_hat) / denom
+        denom = 1.0 + cfg.dt * cfg.mobility * sigma_mean * (
+            k2 - 2.0 * sigma_mean * k4 + (sigma_mean ** 2) * k6
+        )
+        u_new_hat = (u_hat + cfg.dt * cfg.mobility * explicit_hat) / denom
         u_new = torch.fft.irfftn(u_new_hat, s=(nx, ny, nz), norm="ortho")
 
         if cfg.ssc_stabilise and self.ssc is not None \
